@@ -1,7 +1,9 @@
 "use client";
 
-import { Fragment, memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { CheckCircle2, ChevronRight, CornerUpLeft, ListChevronsDownUp, Copy, Link2, Loader2, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Plus, RotateCcw, SmilePlus, Trash2 } from "@multica/ui/icons";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { UI_MOTION_DURATION } from "@multica/ui/lib/motion";
+import { revealElement } from "./use-run-comment-motion";
+import { CheckCircle2, ChevronRight, CornerUpLeft, ListChevronsDownUp, Copy, Link2, Loader2, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Pin, PinOff, Plus, RotateCcw, SmilePlus, Trash2 } from "@multica/ui/icons";
 import { toast } from "sonner";
 import { Card } from "@multica/ui/components/ui/card";
 import { Button, buttonVariants } from "@multica/ui/components/ui/button";
@@ -48,6 +50,7 @@ import { SteerBadge, SteerReceipts } from "./steer-receipts";
 import type { AgentTask, TimelineEntry, Attachment } from "@multica/core/types";
 import { contentReferencesAttachment } from "@multica/core/types";
 import { isDeletedComment } from "@multica/core/issues/comment-deletion";
+import { MAX_PINNED_COMMENTS } from "@multica/core/issues/pinned-comments";
 import { commentSupplementReceipts, isSupplementInFlight } from "@multica/core/issues/run-steering";
 import { useConfigStore } from "@multica/core/config";
 import {
@@ -57,6 +60,7 @@ import {
 } from "@multica/core/attachments/image-sequence";
 import { useCommentCollapseStore, useCommentDraftStore } from "@multica/core/issues/stores";
 import { useT } from "../../i18n";
+import { commentWriteErrorMessage } from "../comment-write-error";
 import { CommentsFoldBar } from "./resolved-thread-bar";
 import { deriveThreadResolution } from "./thread-utils";
 import { RevisionConflictCompare } from "./revision-conflict-compare";
@@ -147,6 +151,10 @@ interface CommentCardProps {
   onCreateSubIssue?: (commentId: string, prompt?: string) => void;
   /** Resolve/unresolve any comment in this thread (commentId = the target row). */
   onResolveToggle?: (commentId: string, resolved: boolean) => void;
+  /** Pin/unpin any comment in this thread; absent for viewers who cannot pin. */
+  onPinToggle?: (commentId: string, pinned: boolean) => void;
+  /** The issue already has the maximum number of pinned comments. */
+  pinLimitReached?: boolean;
   /** Copy a deep link (`#comment-…`) to a single comment in this thread. */
   onCopyLink?: (commentId: string) => void;
   /** Scroll to and flash a comment in this thread. */
@@ -524,9 +532,7 @@ function useEditAttachmentState(
         toast.error(
           errorCode(err) === "revision_conflict"
             ? t(($) => $.revision.conflict)
-            : err instanceof Error && err.message
-            ? err.message
-            : t(($) => $.comment.update_failed),
+            : commentWriteErrorMessage(err, t, t(($) => $.comment.update_failed)),
         );
         return false;
       }
@@ -643,6 +649,8 @@ function useCommentMenuGroups({
   canEdit,
   canDelete,
   resolve,
+  onPinToggle,
+  pinLimitReached = false,
   onStartEdit,
   onReply,
   onAddReaction,
@@ -655,6 +663,8 @@ function useCommentMenuGroups({
   canEdit: boolean;
   canDelete: boolean;
   resolve?: Pick<RowActionItem, "icon" | "label" | "onSelect">;
+  onPinToggle?: (commentId: string, pinned: boolean) => void;
+  pinLimitReached?: boolean;
   onStartEdit: () => void;
   onReply?: () => void;
   onAddReaction: () => void;
@@ -675,6 +685,20 @@ function useCommentMenuGroups({
   }
   const act: RowActionItem[] = [];
   if (resolve) act.push({ key: "resolve", ...resolve });
+  if (onPinToggle) {
+    const pinned = !!entry.pinned_at;
+    act.push(pinned
+      ? { key: "pin", icon: <PinOff className="h-3.5 w-3.5" />, label: t(($) => $.comment.pin.unpin_action), onSelect: () => onPinToggle(entry.id, false) }
+      : {
+          key: "pin",
+          icon: <Pin className="h-3.5 w-3.5" />,
+          label: pinLimitReached
+            ? t(($) => $.comment.pin.limit_action, { max: MAX_PINNED_COMMENTS })
+            : t(($) => $.comment.pin.pin_action),
+          disabled: pinLimitReached,
+          onSelect: () => onPinToggle(entry.id, true),
+        });
+  }
   if (onCreateSubIssue && entry.comment_type === "comment") {
     act.push({
       key: "sub-issue",
@@ -747,6 +771,28 @@ function useAfterMenuClose() {
   return { finalFocus, schedule };
 }
 
+/** "Pinned" after a pinned comment's timestamp; the tooltip names who pinned it. */
+function PinnedMarker({ entry }: { entry: TimelineEntry }) {
+  const { t } = useT("issues");
+  const { getActorName } = useActorName();
+  if (!entry.pinned_at) return null;
+  const label = (
+    <span className="inline-flex shrink-0 cursor-default items-center gap-1 text-caption font-medium text-muted-foreground">
+      <Pin className="h-3 w-3" aria-hidden />
+      {t(($) => $.comment.pin.pinned_marker)}
+    </span>
+  );
+  if (!entry.pinned_by_type || !entry.pinned_by_id) return label;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={label} />
+      <TooltipContent side="top">
+        {t(($) => $.comment.pin.pinned_by, { name: getActorName(entry.pinned_by_type, entry.pinned_by_id) })}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 function CommentRow({
   runHeader,
   runMetadata,
@@ -763,6 +809,8 @@ function CommentRow({
   onToggleReaction,
   onCreateSubIssue,
   onResolveToggle,
+  onPinToggle,
+  pinLimitReached,
   onCopyLink,
   onFocusReply,
 }: {
@@ -784,6 +832,8 @@ function CommentRow({
   onToggleReaction: (commentId: string, emoji: string) => void;
   onCreateSubIssue?: (commentId: string, prompt?: string) => void;
   onResolveToggle?: (commentId: string, resolved: boolean) => void;
+  onPinToggle?: (commentId: string, pinned: boolean) => void;
+  pinLimitReached?: boolean;
   onCopyLink?: (commentId: string) => void;
   /** Moves the caret into the thread's reply box. */
   onFocusReply?: () => void;
@@ -815,6 +865,8 @@ function CommentRow({
     resolve: onResolveToggle && (isResolution
       ? { icon: <RotateCcw className="h-3.5 w-3.5" />, label: t(($) => $.comment.resolve.unresolve_action), onSelect: () => onResolveToggle(entry.id, false) }
       : { icon: <CheckCircle2 className="h-3.5 w-3.5" />, label: t(($) => $.comment.resolve.resolve_with_comment_action), onSelect: () => onResolveToggle(entry.id, true) }),
+    onPinToggle,
+    pinLimitReached,
     onStartEdit: edit.startEdit,
     onReply: onFocusReply && afterClose.schedule(onFocusReply),
     onAddReaction: afterClose.schedule(() => setReactionOpen(true)),
@@ -877,6 +929,7 @@ function CommentRow({
             {new Date(entry.created_at).toLocaleString(locale)}
           </TooltipContent>
         </Tooltip>
+        <PinnedMarker entry={entry} />
 
         <SteerBadge issueId={issueId} entry={entry} />
         {runHeader}
@@ -1174,6 +1227,8 @@ function CommentCardImpl({
   onToggleReaction,
   onCreateSubIssue,
   onResolveToggle,
+  onPinToggle,
+  pinLimitReached,
   onCopyLink,
   onJumpToComment,
   onCollapseResolved,
@@ -1208,10 +1263,23 @@ function CommentCardImpl({
   const isCollapsed = useCommentCollapseStore((s) => s.isCollapsed(issueId, entry.id));
   const toggleCollapse = useCommentCollapseStore((s) => s.toggle);
   const open = !isCollapsed;
-  const handleToggle = useCallback(
-    () => toggleCollapse(issueId, entry.id),
-    [toggleCollapse, issueId, entry.id],
-  );
+  // One-shot WAAPI reveal on explicit user toggles only — Virtuoso scroll
+  // remounts stay completely still.
+  const bodyRevealRef = useRef<HTMLDivElement>(null);
+  const cardElRef = useRef<HTMLDivElement | null>(null);
+  const userToggledOpenRef = useRef(false);
+  const userExpandedRepliesRef = useRef(false);
+  const handleToggle = useCallback(() => {
+    userToggledOpenRef.current = true;
+    toggleCollapse(issueId, entry.id);
+  }, [toggleCollapse, issueId, entry.id]);
+  useLayoutEffect(() => {
+    if (!userToggledOpenRef.current) return;
+    userToggledOpenRef.current = false;
+    if (!open) return;
+    const anim = revealElement(bodyRevealRef.current, UI_MOTION_DURATION.fast * 1000, -3);
+    return () => { anim?.cancel(); };
+  }, [open]);
 
   const edit = useEditAttachmentState(issueId, entry, onEdit);
 
@@ -1240,6 +1308,8 @@ function CommentCardImpl({
     resolve: onResolveToggle && (entry.resolved_at
       ? { icon: <RotateCcw className="h-3.5 w-3.5" />, label: t(($) => $.comment.resolve.unresolve_thread_action), onSelect: () => onResolveToggle(entry.id, false) }
       : { icon: <CheckCircle2 className="h-3.5 w-3.5" />, label: t(($) => $.comment.resolve.resolve_thread_action), onSelect: () => onResolveToggle(entry.id, true) }),
+    onPinToggle,
+    pinLimitReached,
     onStartEdit: edit.startEdit,
     onReply: currentUserId ? afterClose.schedule(focusReply) : undefined,
     onAddReaction: afterClose.schedule(() => setReactionOpen(true)),
@@ -1261,6 +1331,7 @@ function CommentCardImpl({
   } : null);
   const annotationCardRef = annotation.cardRef;
   const cardRef = useCallback((node: HTMLDivElement | null) => {
+    cardElRef.current = node;
     annotationCardRef(node);
     threadScopeRef(node);
   }, [annotationCardRef, threadScopeRef]);
@@ -1287,7 +1358,7 @@ function CommentCardImpl({
       replyTo={row.replyTo && <ReplyToQuote entry={row.replyTo} onJump={onJumpToComment} />}
       commentProps={row.reply ? {
         issueId, entry: row.reply, replies: [], currentUserId, canModerate, onReply, onEdit, onDelete,
-        onToggleReaction, onCreateSubIssue, onResolveToggle, onCopyLink, highlightedCommentId, enteringRunIds,
+        onToggleReaction, onCreateSubIssue, onResolveToggle, onPinToggle, pinLimitReached, onCopyLink, highlightedCommentId, enteringRunIds,
       } : undefined} />
   ) : renderReply(row, managedAnchor);
 
@@ -1320,6 +1391,8 @@ function CommentCardImpl({
             onToggleReaction={onToggleReaction}
             onCreateSubIssue={onCreateSubIssue}
             onResolveToggle={onResolveToggle}
+            onPinToggle={onPinToggle}
+            pinLimitReached={pinLimitReached}
             onCopyLink={onCopyLink}
             onFocusReply={currentUserId ? focusReply : undefined}
           />
@@ -1345,6 +1418,19 @@ function CommentCardImpl({
   const replyResolutionId = resolution.kind === "reply" ? resolution.resolutionId : null;
   const threadExpanded = !!expandedResolvedIds?.has(entry.id);
   const replyFolded = replyResolutionId != null && !threadExpanded;
+  useLayoutEffect(() => {
+    if (!userExpandedRepliesRef.current) return;
+    userExpandedRepliesRef.current = false;
+    if (replyFolded) return;
+    const replies = cardElRef.current?.querySelectorAll<HTMLElement>('[data-mc="comment-reply"]');
+    if (!replies || replies.length === 0) return;
+    const anims: Animation[] = [];
+    for (const el of replies) {
+      const anim = revealElement(el, UI_MOTION_DURATION.fast * 1000, -3);
+      if (anim) anims.push(anim);
+    }
+    return () => { for (const anim of anims) anim.cancel(); };
+  }, [replyFolded]);
   const foldedReplies = replyResolutionId
     ? visibleReplies.filter((r) => r.id !== replyResolutionId)
     : visibleReplies;
@@ -1464,6 +1550,7 @@ function CommentCardImpl({
                       {new Date(entry.created_at).toLocaleString(locale)}
                     </TooltipContent>
                   </Tooltip>
+                  <PinnedMarker entry={entry} />
 
                   <SteerBadge issueId={issueId} entry={entry} />
                   {renderRuns(entry.id, "header")}
@@ -1556,7 +1643,7 @@ function CommentCardImpl({
             `[id^="comment-"]` ancestor to a comment id, so a reading anchor
             taken inside the body would name a comment that does not exist. */}
         {open && !deleted && (
-          <div id={`root-comment-body-${entry.id}`} className="px-4 max-md:px-3 pb-3">
+          <div ref={bodyRevealRef} id={`root-comment-body-${entry.id}`} className="px-4 max-md:px-3 pb-3">
             {edit.editing ? (
               <div
                 {...edit.dropZoneProps}
@@ -1686,7 +1773,10 @@ function CommentCardImpl({
                 <div className="border-t border-border/50 px-4 max-md:px-3 py-2.5">
                   <CommentsFoldBar
                     replies={foldedReplies}
-                    onExpand={() => onResolvedExpandChange?.(entry.id, true)}
+                    onExpand={() => {
+                      userExpandedRepliesRef.current = true;
+                      onResolvedExpandChange?.(entry.id, true);
+                    }}
                   />
                 </div>
               )}

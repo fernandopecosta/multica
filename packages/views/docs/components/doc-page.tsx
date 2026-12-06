@@ -1,6 +1,9 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { useQuery } from "@tanstack/react-query";
+import { useReducedMotion } from "@multica/core/appearance";
+import { UI_EASE_IN, UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
 import {
   History,
   Link as LinkIcon,
@@ -43,10 +46,17 @@ import { useWorkspacePaths } from "@multica/core/paths";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { isImeComposing } from "@multica/core/utils";
 import type { Doc } from "@multica/core/types";
-import { ContentEditor, ReadonlyContent, useEditorUpload } from "../../editor";
+import {
+  ContentEditor,
+  ReadonlyContent,
+  useEditorUpload,
+  type ContentEditorRef,
+} from "../../editor";
 import { ActorAvatar } from "../../common/actor-avatar";
+import { rendersAsPlainText } from "../../rich-content/markdown-limit";
 import { BreadcrumbHeader } from "../../layout/breadcrumb-header";
 import { AppLink, useNavigation } from "../../navigation";
+import { useRestoredScrollRef } from "../../platform/scroll-restoration";
 import { useT, useTimeAgo } from "../../i18n";
 import { useDocDraft } from "./use-doc-draft";
 import { useDocCollab, type DocCollaborator } from "./use-doc-collab";
@@ -60,15 +70,6 @@ import { MoveDialog } from "./move-dialog";
 import { DeleteDocDialog } from "./doc-tree";
 import { useCanDeleteDoc } from "./use-can-delete-doc";
 import { DocNotFound } from "./doc-not-found";
-import { DocsGate } from "./docs-gate";
-
-export function DocPage({ docId }: { docId: string }) {
-  return (
-    <DocsGate>
-      <DocPageContent docId={docId} />
-    </DocsGate>
-  );
-}
 
 /** How long the page waits for the doc's live session info before showing
  *  the doc without it. The two requests leave together, so this is rarely
@@ -108,7 +109,13 @@ function useLiveInfoSettled(docId: string): boolean {
   return settled;
 }
 
-function DocPageContent({ docId }: { docId: string }) {
+export function DocPage({
+  docId,
+  restoreScroll = false,
+}: {
+  docId: string;
+  restoreScroll?: boolean;
+}) {
   const wsId = useWorkspaceId();
   const { t } = useT("docs");
   const query = useQuery(docDetailOptions(wsId, docId));
@@ -125,7 +132,7 @@ function DocPageContent({ docId }: { docId: string }) {
         ) : null}
       </DocPageSkeleton>
     );
-  return <DocEditor key={`${wsId}:${docId}`} doc={query.data} />;
+  return <DocEditor key={`${wsId}:${docId}`} doc={query.data} restoreScroll={restoreScroll} />;
 }
 
 const DOC_TITLE_CLASS = "text-display-sm font-semibold leading-snug wrap-anywhere";
@@ -188,6 +195,17 @@ function DocTitleInput({
   );
 }
 
+function DocBodySkeleton({ className }: { className?: string }) {
+  return (
+    <div className={cn("space-y-3", className)}>
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-4 w-11/12" />
+      <Skeleton className="h-4 w-4/5" />
+      <Skeleton className="h-4 w-2/3" />
+    </div>
+  );
+}
+
 /**
  * The editor's frame while the doc loads: the header and reading column sit
  * where the loaded page puts them, so nothing moves when the content lands.
@@ -242,12 +260,7 @@ function DocPageSkeleton({
                 <Skeleton className="size-4 rounded-full" />
                 <Skeleton className="h-3.5 w-40" />
               </div>
-              <div className="space-y-3">
-                <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-4 w-11/12" />
-                <Skeleton className="h-4 w-4/5" />
-                <Skeleton className="h-4 w-2/3" />
-              </div>
+              <DocBodySkeleton />
             </>
           )}
         </div>
@@ -255,7 +268,7 @@ function DocPageSkeleton({
     </div>
   );
 }
-function DocEditor({ doc }: { doc: Doc }) {
+function DocEditor({ doc, restoreScroll }: { doc: Doc; restoreScroll: boolean }) {
   const { t } = useT("docs");
   const p = useWorkspacePaths();
   const wsId = useWorkspaceId();
@@ -269,7 +282,7 @@ function DocEditor({ doc }: { doc: Doc }) {
   const collab = useDocCollab(doc.id, doc.content);
   const live = collab.mode === "live" ? collab : null;
   const solo = collab.mode === "solo";
-  const { draft, status, dirty, change, retry, reload, setAside } = useDocDraft(doc, solo);
+  const { draft, status, tooLong, dirty, change, retry, reload, setAside } = useDocDraft(doc, solo);
   const liveTitle = useLiveDocTitle(doc, !!live);
   // The live editor appears once its Tiptap instance exists; until then the
   // static copy stands in, so the body never goes blank.
@@ -288,6 +301,23 @@ function DocEditor({ doc }: { doc: Doc }) {
     // Once per mode change: the handlers are recreated every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [solo, !!live]);
+  // The body reaches the draft after a pause in typing: writing it on every
+  // keystroke serialized the whole doc and stored it each time (MUL-10424).
+  // Whatever needs the draft whole first hands it over: a page closed or
+  // reloaded inside that pause, and loading the latest copy after a conflict,
+  // which would otherwise leave the editor holding text the draft never got.
+  const soloEditor = useRef<ContentEditorRef>(null);
+  const changeRef = useRef(change);
+  changeRef.current = change;
+  const flushSoloEditor = useCallback(() => {
+    const content = soloEditor.current?.flushPendingUpdate();
+    if (content != null) changeRef.current({ content });
+  }, []);
+  useEffect(() => {
+    if (!solo) return;
+    window.addEventListener("pagehide", flushSoloEditor);
+    return () => window.removeEventListener("pagehide", flushSoloEditor);
+  }, [solo, flushSoloEditor]);
   const liveSynced = !!live?.synced;
   useEffect(() => (liveSynced ? holdLiveDoc(doc.id) : undefined), [liveSynced, doc.id]);
   const [moving, setMoving] = useState(false);
@@ -304,12 +334,21 @@ function DocEditor({ doc }: { doc: Doc }) {
   const { uploadWithToast } = useEditorUpload();
   const uploadFile = useCallback((file: File) => uploadWithToast(file), [uploadWithToast]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const restoreScrollRef = useRestoredScrollRef("doc-body");
+  const attachScrollRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      scrollRef.current = element;
+      if (restoreScroll) restoreScrollRef(element);
+    },
+    [restoreScroll, restoreScrollRef],
+  );
   const bodyRef = useRef<HTMLDivElement>(null);
   // Changes when the body switches between the static copy and an editor.
   const bodyKey = solo ? "solo" : showLiveEditor ? live!.generation : "static";
   const outline = useDocOutline(bodyRef, scrollRef, bodyKey);
   const showOutline = outline.headings.length >= MIN_OUTLINE_HEADINGS;
 
+  const reduceMotion = useReducedMotion();
   // Discussions. A link from the inbox names one with ?thread=.
   const { data: comments } = useQuery(docCommentsOptions(wsId, doc.id));
   const threads = useMemo(() => groupDocThreads(comments ?? []), [comments]);
@@ -356,7 +395,8 @@ function DocEditor({ doc }: { doc: Doc }) {
     }),
     [t],
   );
-  // A click inside highlighted text opens its discussion.
+  // A click inside highlighted text opens its discussion; a click anywhere
+  // else in the text lets go of the open one.
   const onBodyClick = () => {
     const selection = window.getSelection();
     if (!selection?.isCollapsed || !selection.anchorNode) return;
@@ -364,6 +404,8 @@ function DocEditor({ doc }: { doc: Doc }) {
     if (id) {
       setActiveThread(id);
       setCommentsOpen(true);
+    } else {
+      setActiveThread(null);
     }
   };
   const titleValue = solo ? draft.title : liveTitle.value;
@@ -403,7 +445,7 @@ function DocEditor({ doc }: { doc: Doc }) {
                 </Button>
               ) : status === "saving" || (dirty && status === "saved") ? (
                 t(($) => $.editor.saving)
-              ) : status !== "conflict" ? (
+              ) : status === "saved" ? (
                 t(($) => $.editor.saved)
               ) : null}
             </span>
@@ -475,13 +517,33 @@ function DocEditor({ doc }: { doc: Doc }) {
           <span className="flex-1">
             {t(($) => $.editor.conflict, { name: author })}
           </span>
-          <Button size="sm" onClick={() => void reload()}>
+          <Button
+            size="sm"
+            onClick={() => {
+              flushSoloEditor();
+              void reload();
+            }}
+          >
             {t(($) => $.editor.reload)}
           </Button>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-      <div ref={scrollRef} className="@container min-h-0 min-w-0 flex-1 overflow-auto">
+      {solo && status === "too_long" && tooLong && (
+        <div role="alert" className="border-b bg-warning/10 px-6 py-2 text-body">
+          {tooLong.actual === undefined
+            ? t(($) => $.editor.too_long_uncounted, { max: tooLong.max.toLocaleString() })
+            : t(($) => $.editor.too_long, {
+                max: tooLong.max.toLocaleString(),
+                actual: tooLong.actual.toLocaleString(),
+              })}
+        </div>
+      )}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div
+        ref={attachScrollRef}
+        data-tab-scroll-root={restoreScroll ? "doc-body" : undefined}
+        className="@container min-h-0 min-w-0 flex-1 overflow-auto"
+      >
         <div className="flex min-h-full">
           <div className="min-w-0 flex-1">
             <div className="mx-auto max-w-4xl px-6 py-8 @3xl:px-16">
@@ -536,10 +598,25 @@ function DocEditor({ doc }: { doc: Doc }) {
                   </TooltipContent>
                 </Tooltip>
               </div>
-              <div ref={bodyRef} onClick={onBodyClick}>
+              <motion.div
+                key={doc.id}
+                ref={bodyRef}
+                onClick={onBodyClick}
+                initial={reduceMotion ? false : { opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: reduceMotion ? 0 : 0.12, ease: UI_EASE_OUT }}
+              >
                 {!solo ? (
                   <>
-                    {!showLiveEditor && <ReadonlyContent content={doc.content} className="min-h-80" />}
+                    {!showLiveEditor &&
+                      // A doc too long to format would stand in as its raw
+                      // text: nothing like what the editor then shows, and a
+                      // layout of all of it while the editor is loading.
+                      (rendersAsPlainText(doc.content) ? (
+                        <DocBodySkeleton className="min-h-80" />
+                      ) : (
+                        <ReadonlyContent content={doc.content} className="min-h-80" />
+                      ))}
                     {live?.ready && (
                       <div hidden={!showLiveEditor}>
                         <ContentEditor
@@ -559,10 +636,10 @@ function DocEditor({ doc }: { doc: Doc }) {
                   </>
                 ) : (
                 <ContentEditor
+                  ref={soloEditor}
                   selectionAction={commentAction}
                   value={draft.content}
                   onUpdate={(content) => change({ content })}
-                  debounceMs={0}
                   flushPendingOnUnmount
                   placeholder={t(($) => $.editor.placeholder)}
                   enableSlashCommands
@@ -572,7 +649,7 @@ function DocEditor({ doc }: { doc: Doc }) {
                   className="min-h-80"
                 />
                 )}
-              </div>
+              </motion.div>
             </div>
           </div>
           {/* The discussions panel takes the right side; the outline yields. */}
@@ -587,25 +664,29 @@ function DocEditor({ doc }: { doc: Doc }) {
           )}
         </div>
       </div>
-      {commentsOpen && (
-        <DocCommentsPanel
-          docId={doc.id}
-          threads={threads}
-          missing={highlights.missing}
-          activeId={activeThread}
-          draft={newAnchor}
-          onActivate={activateThread}
-          onDeactivate={() => setActiveThread(null)}
-          onDraftDone={(id) => {
-            setNewAnchor(null);
-            if (id) setActiveThread(id);
-          }}
-          onClose={() => {
-            setCommentsOpen(false);
-            setNewAnchor(null);
-          }}
-        />
-      )}
+      <AnimatePresence initial={false}>
+        {commentsOpen && (
+          <DocCommentsDrawer key="doc-comments-panel" reduceMotion={reduceMotion}>
+            <DocCommentsPanel
+              docId={doc.id}
+              threads={threads}
+              missing={highlights.missing}
+              activeId={activeThread}
+              draft={newAnchor}
+              onActivate={activateThread}
+              onDeactivate={() => setActiveThread(null)}
+              onDraftDone={(id) => {
+                setNewAnchor(null);
+                if (id) setActiveThread(id);
+              }}
+              onClose={() => {
+                setCommentsOpen(false);
+                setNewAnchor(null);
+              }}
+            />
+          </DocCommentsDrawer>
+        )}
+      </AnimatePresence>
       </div>
       <MoveDialog
         target={moving ? { kind: "doc", id: doc.id, title: doc.title } : null}
@@ -616,6 +697,30 @@ function DocEditor({ doc }: { doc: Doc }) {
         onOpenChange={setDeleting}
       />
     </div>
+  );
+}
+
+function DocCommentsDrawer({
+  reduceMotion,
+  children,
+}: {
+  reduceMotion: boolean;
+  children: React.ReactNode;
+}) {
+  const isPresent = useIsPresent();
+  // The doc column takes its new width in one step and only the drawer moves:
+  // animating the width would lay out the whole doc on every frame. On the way
+  // out the drawer leaves the flow at once and slides off above the doc.
+  return (
+    <motion.div
+      inert={!isPresent}
+      initial={reduceMotion ? false : { x: "100%" }}
+      animate={{ x: 0, transition: { duration: reduceMotion ? 0 : UI_MOTION_DURATION.fast, ease: UI_EASE_OUT } }}
+      exit={{ x: "100%", transition: { duration: reduceMotion ? 0 : UI_MOTION_DURATION.micro, ease: UI_EASE_IN } }}
+      className={cn("flex h-full shrink-0", !isPresent && "absolute inset-y-0 right-0")}
+    >
+      {children}
+    </motion.div>
   );
 }
 
